@@ -148,7 +148,7 @@ class ReportWindow(qt.QWidget):
                     value_str = f"{item['value']:.2f}"
                 else:
                     value_str = str(item['value'])
-                lines.append(f"{category}\t{item['id']}\t{item['measurement']}\t{value_str}\t{item['unit']}")
+                lines.append(f"{category}\t{item['id']}\t{item['measurement']}\t{value_str}\t{item['unit']}\t{item.get('std_id','')}")
         return "\n".join(lines)
 
     def _generate_full_report_text(self):
