@@ -1468,7 +1468,7 @@ def install_export_button_for(gui,
                         node_id = item.get("id", "")
                         eq_str = f"{item.get('measurement', '')} = {item.get('value', '')} {item.get('unit', '')}"
                         gui_equations[f"EQ_{node_id}"] = eq_str
-        # -----------------------------------
+# -----------------------------------
         for variant_name, variant_meta in runs:
             # Filter landmarks for this run
             filtered = _collect_landmarks_for_variant(
@@ -1483,68 +1483,9 @@ def install_export_button_for(gui,
                 print(f"[export] {method} / {variant_name}: "
                       "no landmarks matched — skipping")
                 continue
-                filtered += _collect_line_lengths(method, variant_name)
-                filtered += _collect_angle_measurements(method, variant_name)
-            if not filtered:
-                print(f"[export] {method} / {variant_name}: "
-                      "no landmarks matched — skipping")
-                continue
 
             # Variant resolution
             resolved_variant = variant
-            if variant == "auto":
-                resolved_variant = _derive_variant(method, session)
-            elif callable(variant):
-                try:
-                    resolved_variant = variant()
-                except Exception:
-                    resolved_variant = "default"
-
-            session["variant"] = resolved_variant
-
-            extra = None
-            if metadata_provider:
-                try:
-                    extra = metadata_provider()
-                except Exception as e:
-                    print(f"metadata_provider failed: {e}")
-
-            try:
-                path = ex.write_session_file(
-                    method=method,
-                    subject_id=session["subject_id"],
-                    session=session,
-                    extra_meta=gui_equations,
-                    variant=variant_name,
-                    landmark_rows=filtered,
-                )
-                written.append((variant_name, os.path.basename(path),
-                                len(filtered)))
-            except Exception as e:
-                print(f"[export] {method} / {variant_name}: "
-                      f"write failed — {e}")
-
-        # ---- Summary dialog ----
-        if not written:
-            slicer.util.warningDisplay(
-                f"No files written for {method}.")
-            return
-
-        summary_lines = [
-            f"Exported {len(written)} file(s) for {method}:",
-            ""
-        ]
-        for vname, fname, nrows in written:
-            summary_lines.append(f"  [{vname}] {fname}  ({nrows} landmarks)")
-        summary_lines.append("")
-        summary_lines.append(f"Folder: {os.path.join(ex.folder, method)}")
-
-        slicer.util.infoDisplay("\n".join(summary_lines))
-
-    button.clicked.connect(on_click)
-    parent_layout.addWidget(button)
-    return button
-
 
 def _derive_variant(method, session):
     plane = session.get("plane_method", "")
