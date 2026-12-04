@@ -343,6 +343,39 @@ def _collect_Gerasimov_variant(all_landmarks, variant):
                 rows.append(r)
         if rows:
             return rows
+            # --- NEW: Collect Angle Nodes (e.g., AS_Angle, AR_Angle) ---
+            try:
+                angle_nodes = slicer.util.getNodesByClass("vtkMRMLMarkupsAngleNode")
+                for node in angle_nodes:
+                    node_name = node.GetName()
+                    try:
+                        # Get the scalar angle value in degrees
+                        angle_val = node.GetMeasurement("angle").GetValue()
+                    except Exception:
+                        continue
+
+                    # Map roles and canonical names for the R script
+                    n_lower = node_name.lower()
+                    if "as_" in n_lower or "pred" in n_lower:
+                        role = "pred"
+                        landmark_name = "nasal_angle_pred"
+                    elif "ar_" in n_lower or "true" in n_lower:
+                        role = "true"
+                        landmark_name = "nasal_angle"
+                    else:
+                        role = "unknown"
+                        landmark_name = node_name
+
+                    rows.append({
+                        "point_list": _safe_text(node_name),
+                        "landmark":   _safe_text(landmark_name),
+                        "definition": "angle_degrees", # R script looks for this exact string
+                        "role":       role,
+                        "R": angle_val, "A": 0.0, "S": 0.0, # Store angle in the R column
+                    })
+            except Exception:
+                pass
+            # -------------------------------------------------------------
 
     # Layout 2: error lines (prn/R2)
     for prefix, landmark in (("prn", "pronasale"), ("R2", "R2")):
