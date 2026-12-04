@@ -1287,7 +1287,110 @@ class RStudioExporter(object):
                             f"{r['R']:.4f}", f"{r['A']:.4f}", f"{r['S']:.4f}"])
 
         return path
+def _extract_provenance(node):
+    extra = []
+    if not node: return ""
+    try:
+        desc = node.GetNthControlPointDescription(0)
+        if desc: extra.append(desc)
+        for attr in node.GetAttributeNames():
+            extra.append(f"{attr}={node.GetAttribute(attr)}")
+    except Exception:
+        pass
+    return f" [{' | '.join(extra)}]" if extra else ""
 
+def _collect_line_lengths(method, variant):
+    rows = []
+    def emit(point_list, landmark, definition, role, value, node=None):
+        prov = _extract_provenance(node)
+        rows.append({
+            "point_list": point_list, "landmark": landmark,
+            "definition": f"{definition}{prov}".strip(), "role": role,
+            "R": float(value), "A": 0.0, "S": 0.0,
+        })
+    def _len(node):
+        if node.GetNumberOfControlPoints() < 2: return None
+        p0 = [0.0,0.0,0.0]; p1 = [0.0,0.0,0.0]
+        node.GetNthControlPointPositionWorld(0, p0)
+        node.GetNthControlPointPositionWorld(1, p1)
+        return ((p1[0]-p0[0])**2 + (p1[1]-p0[1])**2 + (p1[2]-p0[2])**2)**0.5
+
+    if method == "Ryu":
+        for node in slicer.util.getNodesByClass("vtkMRMLMarkupsLineNode"):
+            n = node.GetName()
+            mh = re.match(r"^(N\d+)$", n)
+            mt = re.match(r"^True_(N\d+)$", n)
+            mp = re.match(r"^Predicted_(N\d+)$", n)
+            if mh:
+                L = _len(node)
+                if L: emit(n, mh.group(1) + "_hard", "line_length_true", "true", L, node)
+            elif mt:
+                L = _len(node)
+                if L: emit(n, mt.group(1), "line_length_true", "true", L, node)
+            elif mp:
+                L = _len(node)
+                if L: emit(n, mp.group(1), "line_length_pred", "pred", L, node)
+    return rows
+
+def _collect_angle_measurements(method, variant):
+    rows = []
+    def emit(node_name, landmark, definition, role, value, node=None):
+        try: v = float(value)
+        except (TypeError, ValueError): return
+        prov = _extract_provenance(node)
+        rows.append({
+            "point_list": node_name, "landmark": landmark,
+            "definition": f"{definition}{prov}".strip(), "role": role,
+            "R": v, "A": 0.0, "S": 0.0,
+        })
+    def _angle(node):
+        try: return node.GetAngleDegrees()
+        except Exception:
+            try: return node.GetMeasurement('angle').GetValue()
+            except Exception: return None
+
+    if method == "TedeschiOliviera":
+        for node in slicer.util.getNodesByClass("vtkMRMLMarkupsAngleNode"):
+            n = node.GetName(); a = _angle(node)
+            if a is None: continue
+            if n == "AS_Angle": emit(n, "nasal_angle_pred", "angle_degrees_pred", "pred", a, node)
+            elif n == "AR_Angle": emit(n, "nasal_angle", "angle_degrees_true", "true", a, node)
+
+    elif method == "PurkaitSingh":
+        soft = slicer.util.getFirstNodeByName("PS_soft_tissue")
+        def _pos(node, label, fuzzy=False):
+            if node is None: return None
+            for i in range(node.GetNumberOfControlPoints()):
+                lbl = node.GetNthControlPointLabel(i) or ""
+                hit = (label.lower() in lbl.lower()) if fuzzy else (lbl == label)
+                if hit:
+                    p = [0.0, 0.0, 0.0]
+                    node.GetNthControlPointPositionWorld(i, p)
+                    return np.array(p)
+            return None
+        def _calc_angle(p1, p2, p3):
+            if p1 is None or p2 is None or p3 is None: return None
+            v1 = p1 - p2; v2 = p3 - p2
+            n1 = np.linalg.norm(v1); n2 = np.linalg.norm(v2)
+            if n1 < 1e-9 or n2 < 1e-9: return None
+            cos_a = np.dot(v1, v2) / (n1 * n2)
+            return float(np.degrees(np.arccos(np.clip(cos_a, -1.0, 1.0))))
+
+        prn = _pos(soft, "prn", fuzzy=True) or _pos(soft, "pronasale", fuzzy=True)
+        sn  = _pos(soft, "sn'", fuzzy=True) or _pos(soft, "subnasale", fuzzy=True)
+        rhi = _pos(soft, "rhi'", fuzzy=True) or _pos(soft, "rhinion", fuzzy=True)
+        nt  = _pos(soft, "nt", fuzzy=True)
+        alL = _pos(soft, "X1(alL)") or _pos(soft, "alL", fuzzy=True)
+        alR = _pos(soft, "X2(alR)") or _pos(soft, "alR", fuzzy=True)
+
+        ang1 = _calc_angle(rhi, prn, sn)
+        if ang1 is not None: emit("PS_Angle_rhi_prn_sn", "rhi'-prn-sn'", "angle_degrees_true", "true", ang1, soft)
+        ang2 = _calc_angle(prn, sn, nt)
+        if ang2 is not None: emit("PS_Angle_prn_sn_nt", "prn-sn'-nt", "angle_degrees_true", "true", ang2, soft)
+        ang3 = _calc_angle(alL, prn, alR)
+        if ang3 is not None: emit("PS_Angle_al_prn_al", "al-prn-al", "angle_degrees_true", "true", ang3, soft)
+
+    return rows
 # ==================================================================
 #  Singleton
 # ==================================================================
@@ -1370,6 +1473,8 @@ def install_export_button_for(gui,
             # Filter landmarks for this run
             filtered = _collect_landmarks_for_variant(
                 all_landmarks, method, variant_meta)
+                filtered += _collect_line_lengths(method, variant_name)
+                filtered += _collect_angle_measurements(method, variant_name)
             if not filtered:
                 print(f"[export] {method} / {variant_name}: "
                       "no landmarks matched — skipping")
