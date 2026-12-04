@@ -1,23 +1,6 @@
-```python
 # ==============================================================================
-# Advanced Orbital Workflow - CONSOLE EDITION (v21 - Final Layout Crash Fix)
+# Advanced Orbital Workflow - CONSOLE EDITION (v25 - Midpoint of Half-Curves)
 # ==============================================================================
-# This is a self-contained script that creates a full GUI when pasted directly
-# into the 3D Slicer Python Interactor console.
-#
-# CORRECTIONS:
-# - Fixed the 'AttributeError: 'NoneType' object has no attribute 'addRow''
-#   crash by correctly initializing the layout for all collapsible boxes.
-# - This version is stable, free of startup crashes, and all UI elements
-#   are guaranteed to display correctly.
-#
-# INSTRUCTIONS:
-# 1. Open 3D Slicer.
-# 2. Open the Python Interactor (View -> Python Interactor or Ctrl+3).
-# 3. Copy this ENTIRE script block.
-# 4. Paste it into the console and press Enter. The GUI will appear.
-# ==============================================================================
-
 import slicer
 import qt
 import logging
@@ -50,7 +33,7 @@ class AdvancedOrbitalWorkflowLogic:
         self.undo_runs()
         blueprint_nodes = slicer.util.getNodesByClass("vtkMRMLMarkupsNode")
         for node in blueprint_nodes:
-            if "orbit bisecting line" in node.GetName() or node.GetName() in ["FHP", "Sagittal", "Frontal", "OBH_L", "OBH_R", "OBB_L", "OBB_R", "SOM_L", "SOM_R", "IOM_L", "IOM_R", "MOM_L", "MOM_R", "LOM_L", "LOM_R", "DLOM_L", "DLOM_R"]:
+            if "orbit bisecting line" in node.GetName() or node.GetName() in ["FHP", "Sagittal", "Frontal", "OBH_L", "OBH_R", "OBB_L", "OBB_R", "SOM_L", "SOM_R", "IOM_L", "IOM_R", "MOM_L", "MOM_R", "LOM_L", "LOM_R", "DLOM_L", "DLOM_R", "L_tangent", "R_tangent", "MW_offset_L", "MW_offset_R", ]:
                 slicer.mrmlScene.RemoveNode(node)
 
     def run_script_with_error_handling(self, script_function, *args):
@@ -108,67 +91,198 @@ class AdvancedOrbitalWorkflowLogic:
         slicer.app.processEvents()
         return True
 
+    def _execute_create_tangents(self):
+        for side in ['L', 'R']:
+            for name in (f"{side}_tangent", f"MW_offset_{side}"):
+                n = slicer.util.getFirstNodeByName(name)
+                if n: slicer.mrmlScene.RemoveNode(n)
+
+        lmk_n = slicer.util.getFirstNodeByName("Guyomarch_hard_tissue")
+        if not lmk_n: raise ValueError("'Guyomarch_hard_tissue' not found. Run Step 1 first.")
+
+        def unit(v):
+            v = np.array(v, dtype=float); n = np.linalg.norm(v)
+            return v / n if n > 1e-9 else v
+
+        def get_pos(lbl):
+            idx = lmk_n.GetControlPointIndexByLabel(lbl)
+            if idx == -1: return None
+            pos = [0, 0, 0]; lmk_n.GetNthControlPointPositionWorld(idx, pos)
+            return np.array(pos)
+
+        poR, poL, n_lmk = get_pos('poR'), get_pos('poL'), get_pos('n')
+        if any(p is None for p in (poR, poL, n_lmk)): raise ValueError("Landmarks 'poR', 'poL', 'n' are required.")
+
+        v_r = unit(poR - poL)
+        v_a_raw = n_lmk - (poR + poL) / 2.0
+        v_a = unit(v_a_raw - np.dot(v_a_raw, v_r) * v_r) # Anterior
+        v_s = unit(np.cross(v_r, v_a)) # Superior
+
+        for side in ['L', 'R']:
+            orbit_curve = slicer.util.getFirstNodeByName(f"{side}_orbit")
+            bisect_line = slicer.util.getFirstNodeByName(f"{side} orbit bisecting line")
+            if not orbit_curve or orbit_curve.GetNumberOfControlPoints() < 3:
+                raise ValueError(f"Closed curve '{side}_orbit' with >2 points is required for M&W.")
+            if not bisect_line:
+                raise ValueError(f"'{side} orbit bisecting line' not found. Run Step 2 first.")
+
+            bl_p0 = np.zeros(3)
+            bisect_line.GetNthControlPointPositionWorld(0, bl_p0)
+
+            pts = slicer.util.arrayFromMarkupsControlPoints(orbit_curve)
+            tck, u = splprep([pts[:, i] for i in range(3)], s=0, per=True)
+            uu = np.linspace(u.min(), u.max(), 600)
+            x, y, z = splev(uu, tck, der=0)
+            interp = np.c_[x, y, z]
+
+            # Project points onto the Superior-Inferior axis to find where they cross the bisecting line
+            proj_si = np.dot(interp - bl_p0, v_s)
+            
+            # Find indices where the curve crosses the bisecting line plane
+            crossings = np.where(np.diff(np.sign(proj_si)) != 0)[0]
+            if len(crossings) < 2:
+                raise ValueError(f"Could not find two intersections between {side}_orbit and bisecting line.")
+            
+            # Take the first two crossings (medial and lateral intersections)
+            c1, c2 = crossings[0], crossings[1]
+            if c1 > c2: c1, c2 = c2, c1
+            
+            # Slice the curve into two continuous arcs between the intersections
+            arc1 = interp[c1:c2]
+            arc2 = np.vstack((interp[c2:], interp[:c1]))
+            
+            # Determine which arc is superior based on mean v_s projection
+            if np.mean(arc1 @ v_s) > np.mean(arc2 @ v_s):
+                sup_arc = arc1
+                inf_arc = arc2
+            else:
+                sup_arc = arc2
+                inf_arc = arc1
+
+            # Midpoint of the half-curves (the dead center of the supra/infraorbital rims)
+            sup_mid = sup_arc[len(sup_arc) // 2]
+            inf_mid = inf_arc[len(inf_arc) // 2]
+
+            tangent_node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsLineNode", f"{side}_tangent")
+            t_vec = unit(inf_mid - sup_mid)
+            
+            # Draw tangent
+            tangent_node.AddControlPoint(sup_mid - t_vec * 3.0)
+            tangent_node.AddControlPoint(inf_mid + t_vec * 3.0)
+            dnode = tangent_node.GetDisplayNode()
+            dnode.SetSelectedColor(1.0, 0.5, 0.0)
+            dnode.SetColor(1.0, 0.5, 0.0)
+
+            logging.info(f"{side}_tangent created: sup_mid={sup_mid.round(2)}, inf_mid={inf_mid.round(2)}")
+
+        slicer.app.processEvents()
+        return True
+
     def _execute_script3(self, run_id, model_key, model_urls, statusLabel, si_method, ml_method, ap_method):
         method_str=f"SI-{si_method[0]}_ML-{ml_method[0]}_AP-{ap_method[0]}";run_name=f"Run{run_id}_{model_key.replace(' ','_')}_{method_str}"
         logging.info(f"--- Creating {run_name} ---");statusLabel.text="Starting...";slicer.app.processEvents()
         def unit(v):v=np.array(v,dtype=float);n=np.linalg.norm(v);return v/n if n>1e-9 else v
         def get_pos(n,lbl):idx=n.GetControlPointIndexByLabel(lbl);pos=[0,0,0];assert idx!=-1,f"'{lbl}' not found!";n.GetNthControlPointPositionWorld(idx,pos);return np.array(pos)
         side_sfx='_L' if 'Left' in model_key else '_R';side_lbl=side_sfx.replace('_','');sex='Male' if 'Male' in model_key else 'Female'
-        lmk_n=slicer.util.getFirstNodeByName("Guyomarch_hard_tissue");obh=slicer.util.getFirstNodeByName(f"OBH{side_sfx}");obb=slicer.util.getFirstNodeByName(f"OBB{side_sfx}")
-        if not all([lmk_n,obh,obb]): raise ValueError("Missing measurement nodes from Step 4.")
-        poR,poL,n_lmk=get_pos(lmk_n,'poR'),get_pos(lmk_n,'poL'),get_pos(lmk_n,'n')
-        v_r,v_a_r=unit(poR-poL),n_lmk-(poR+poL)/2.0;v_a=unit(v_a_r-np.dot(v_a_r,v_r)*v_r);v_s=unit(np.cross(v_r,v_a))
-        if si_method=="Kazuta et al. 2022":coeffs={"Male":{"L":0.585,"R":0.572},"Female":{"L":0.544,"R":0.536}};p_si=get_pos(lmk_n,f'sk{side_lbl}')-v_s*(coeffs[sex][side_lbl]*obh.GetLineLengthWorld())
-        else: p_si=get_pos(lmk_n,f'sk{side_lbl}')-v_s*(0.441*obh.GetLineLengthWorld())
-        p_ml=get_pos(lmk_n,f'd{side_lbl}')+(-v_r if side_sfx=='_L' else v_r)*(0.576*obb.GetLineLengthWorld())
-        if ap_method!="Mautner and Wilkinson 2003":
-            if ap_method=="Kazuta et al. 2022":coeffs={"Male":{"L":0.392,"R":0.391},"Female":{"L":0.370,"R":0.372}};p_ap=get_pos(lmk_n,f'dlom{side_lbl}')+v_a*(coeffs[sex][side_lbl]*obh.GetLineLengthWorld())
-            else:p_ap=get_pos(lmk_n,f'dlom{side_lbl}')+v_a*(0.513*obh.GetLineLengthWorld())
-            A,b=np.array([v_s,v_r,v_a]),np.array([np.dot(v_s,p_si),np.dot(v_r,p_ml),np.dot(v_a,p_ap)]);target=np.linalg.solve(A,b)
-        else:
-            # --- Definitive Mautner "Slide" Logic v3 ---
-            # a) Define the initial eyeball center line based on SI and ML planes.
-            initial_line_pt = np.linalg.lstsq(np.array([v_s, v_r]), np.array([np.dot(v_s, p_si), np.dot(v_r, p_ml)]), rcond=None)[0]
-            initial_line_vec = v_a # This line runs parallel to the AP axis
-
-            # b) Get the M&W orbital tangent line
-            orbit_curve = slicer.util.getFirstNodeByName(f"{side_lbl}_orbit")
-            if not orbit_curve or orbit_curve.GetNumberOfControlPoints() < 3: raise ValueError(f"'{side_lbl}_orbit' curve with >2 points required for M&W.")
-            pts=slicer.util.arrayFromMarkupsControlPoints(orbit_curve);tck,u=splprep([pts[:,i] for i in range(3)],s=0,per=True);x,y,z=splev(np.linspace(u.min(),u.max(),200),tck,der=0)
-            interp_pts=np.c_[x,y,z];hi_pt=interp_pts[np.argmax(interp_pts[:,2])];lo_pt=interp_pts[np.argmin(interp_pts[:,2])]
-            tangent_pt, tangent_vec = hi_pt, unit(lo_pt - hi_pt)
-
-            # c) Define a plane that is parallel to the tangent and 3.88mm anterior to it
-            plane_normal = v_a
-            plane_point = tangent_pt + plane_normal * 3.88
-            
-            # d) Find the intersection of the initial eyeball line with this new plane.
-            # This is the final target point. It lies on the SI/ML line and is exactly
-            # 3.88mm anterior to the M&W tangent.
-            dot_v_n = np.dot(initial_line_vec, plane_normal)
-            if abs(dot_v_n) < 1e-6: raise ValueError("Initial position line is parallel to the M&W constraint plane. Cannot solve.")
-            w = initial_line_pt - plane_point
-            s = -np.dot(w, plane_normal) / dot_v_n
-            target = initial_line_pt + s * initial_line_vec
-        scene_path=os.path.join(slicer.app.temporaryPath,f"{model_key.replace(' ','_')}.mrb");statusLabel.text="Downloading...";slicer.app.processEvents();urllib.request.urlretrieve(model_urls[model_key],scene_path)
+        
+        # Download and Load Scene FIRST to get Globe Radius
+        scene_path=os.path.join(slicer.app.temporaryPath,f"{model_key.replace(' ','_')}.mrb")
+        statusLabel.text="Downloading...";slicer.app.processEvents();urllib.request.urlretrieve(model_urls[model_key],scene_path)
         statusLabel.text="Loading...";slicer.app.processEvents();before=set(slicer.util.getNodes().values())
         if not slicer.util.loadScene(scene_path,{"clear":False}):raise RuntimeError("loadScene failed.")
-        newly_loaded_nodes=list(set(slicer.util.getNodes().values())-before);shNode=slicer.vtkMRMLSubjectHierarchyNode.GetSubjectHierarchyNode(slicer.mrmlScene);runFolder=shNode.CreateFolderItem(shNode.GetSceneItemID(),run_name)
-        oa_p,xf_orig=None,None
+        newly_loaded_nodes=list(set(slicer.util.getNodes().values())-before)
+        shNode=slicer.vtkMRMLSubjectHierarchyNode.GetSubjectHierarchyNode(slicer.mrmlScene)
+        runFolder=shNode.CreateFolderItem(shNode.GetSceneItemID(),run_name)
+        
+        oa_p,op_p,xf_orig=None,None,None
         for n in newly_loaded_nodes:
             shNode.SetItemParent(shNode.GetItemByDataNode(n),runFolder)
             if n.IsA("vtkMRMLLinearTransformNode") and "EyeTransform" in n.GetName():xf_orig=n
             elif n.IsA("vtkMRMLMarkupsFiducialNode"):
-                idx=n.GetControlPointIndexByLabel(f"oa{side_lbl}")
-                if idx!=-1:pos=[0,0,0];n.GetNthControlPointPositionWorld(idx,pos);oa_p=np.array(pos)
+                idx_oa=n.GetControlPointIndexByLabel(f"oa{side_lbl}")
+                if idx_oa!=-1:pos=[0,0,0];n.GetNthControlPointPositionWorld(idx_oa,pos);oa_p=np.array(pos)
+                idx_op=n.GetControlPointIndexByLabel(f"op{side_lbl}")
+                if idx_op!=-1:pos=[0,0,0];n.GetNthControlPointPositionWorld(idx_op,pos);op_p=np.array(pos)
         if not xf_orig or oa_p is None:raise ValueError("Missing 'EyeTransform' or 'oa' from loaded model.")
-        t_v=target-oa_p;x_mat=vtk.vtkMatrix4x4();xf_orig.GetMatrixTransformToParent(x_mat)
-        t_mat=vtk.vtkMatrix4x4();[t_mat.SetElement(i,3,t_v[i]) for i in range(3)];vtk.vtkMatrix4x4.Multiply4x4(t_mat,x_mat,x_mat);xf_orig.SetMatrixTransformToParent(x_mat)
+        
+        # Calculate Target
+        lmk_n=slicer.util.getFirstNodeByName("Guyomarch_hard_tissue");obh=slicer.util.getFirstNodeByName(f"OBH{side_sfx}");obb=slicer.util.getFirstNodeByName(f"OBB{side_sfx}")
+        if not all([lmk_n,obh,obb]): raise ValueError("Missing measurement nodes from Step 4.")
+        poR,poL,n_lmk=get_pos(lmk_n,'poR'),get_pos(lmk_n,'poL'),get_pos(lmk_n,'n')
+        v_r,v_a_r=unit(poR-poL),n_lmk-(poR+poL)/2.0;v_a=unit(v_a_r-np.dot(v_a_r,v_r)*v_r);v_s=unit(np.cross(v_r,v_a))
+        
+        if si_method=="Kazuta et al. 2022":
+            coeffs={"Male":{"L":0.585,"R":0.572},"Female":{"L":0.544,"R":0.536}}
+            p_si=get_pos(lmk_n,f'sk{side_lbl}')-v_s*(coeffs[sex][side_lbl]*obh.GetLineLengthWorld())
+        else: 
+            p_si=get_pos(lmk_n,f'sk{side_lbl}')-v_s*(0.441*obh.GetLineLengthWorld())
+        p_ml=get_pos(lmk_n,f'd{side_lbl}')+(-v_r if side_sfx=='_L' else v_r)*(0.576*obb.GetLineLengthWorld())
+        
+        if ap_method!="Mautner and Wilkinson 2003":
+            if ap_method=="Kazuta et al. 2022":
+                coeffs={"Male":{"L":0.392,"R":0.391},"Female":{"L":0.370,"R":0.372}}
+                p_ap=get_pos(lmk_n,f'dlom{side_lbl}')+v_a*(coeffs[sex][side_lbl]*obh.GetLineLengthWorld())
+            else:
+                p_ap=get_pos(lmk_n,f'dlom{side_lbl}')+v_a*(0.513*obh.GetLineLengthWorld())
+            A,b=np.array([v_s,v_r,v_a]),np.array([np.dot(v_s,p_si),np.dot(v_r,p_ml),np.dot(v_a,p_ap)])
+            target=np.linalg.solve(A,b)
+        else:
+            # Mautner & Wilkinson
+            tangent_node = slicer.util.getFirstNodeByName(f"{side_lbl}_tangent")
+            if not tangent_node:
+                raise ValueError(f"'{side_lbl}_tangent' not found. Click 'Create M&W Tangent Lines' first.")
+            tp0, tp1 = np.zeros(3), np.zeros(3)
+            tangent_node.GetNthControlPointPositionWorld(0, tp0)
+            tangent_node.GetNthControlPointPositionWorld(1, tp1)
+            tangent_mid = (tp0 + tp1) / 2.0
+            t_dir = unit(tp1 - tp0)
+            
+            R = np.linalg.norm(oa_p - op_p) / 2.0 if op_p is not None else 12.0
+            
+            initial_line_pt = np.linalg.lstsq(np.array([v_s, v_r]), np.array([np.dot(v_s, p_si), np.dot(v_r, p_ml)]), rcond=None)[0]
+            
+            # Solve for target (anterior pole position) such that distance to tangent is 3.88
+            # We want dist(initial_line_pt + R*v_a + s*v_a, tangent) = 3.88
+            w0      = (initial_line_pt + R * v_a) - tp0
+            c       = v_a - np.dot(v_a, t_dir) * t_dir
+            w0_perp = w0 - np.dot(w0, t_dir) * t_dir
+
+            A = float(np.dot(c, c))
+            B = float(2.0 * np.dot(w0_perp, c))
+            C = float(np.dot(w0_perp, w0_perp) - 3.88**2)
+
+            disc = B*B - 4*A*C
+            if disc < 0 or A < 1e-9:
+                raise ValueError("M&W constraint has no solution — check orbit curve and SI/ML measurements.")
+
+            sqrt_disc = np.sqrt(disc)
+            s_lo = (-B - sqrt_disc) / (2*A)
+            s_hi = (-B + sqrt_disc) / (2*A)
+            s_final = max(s_lo, s_hi, key=lambda s: np.dot((initial_line_pt + (R+s)*v_a) - tangent_mid, v_a))
+            target = initial_line_pt + (R + s_final) * v_a
+
+            # Diagnostic visual offset
+            diag = slicer.util.getFirstNodeByName(f"MW_offset_{side_lbl}")
+            if diag: slicer.mrmlScene.RemoveNode(diag)
+            diag = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsLineNode", f"MW_offset_{side_lbl}")
+            v_to_t = target - tp0
+            proj_len = np.dot(v_to_t, t_dir)
+            proj_pt = tp0 + proj_len * t_dir
+            diag.AddControlPoint(proj_pt)
+            diag.AddControlPoint(target)
+            dn = diag.GetDisplayNode()
+            dn.SetSelectedColor(1, 0, 1); dn.SetColor(1, 0, 1)
+
+            logging.info(f"M&W {side_lbl}: target={target.round(2)}, |offset|={np.linalg.norm(target - proj_pt):.2f} mm, R={R:.2f}")
+
+        t_v=target-oa_p
+        x_mat=vtk.vtkMatrix4x4();xf_orig.GetMatrixTransformToParent(x_mat)
+        t_mat=vtk.vtkMatrix4x4();[t_mat.SetElement(i,3,t_v[i]) for i in range(3)]
+        vtk.vtkMatrix4x4.Multiply4x4(t_mat,x_mat,x_mat);xf_orig.SetMatrixTransformToParent(x_mat)
         statusLabel.text=f"SUCCESS! Created '{run_name}'.";
         
-        # --- Store the settings of this run ---
         self.gui.lastRunSettings = {
-            "model": model_key.split(" ")[0], # Just 'Male' or 'Female'
+            "model": model_key.split(" ")[0],
             "si": si_method,
             "ml": ml_method,
             "ap": ap_method
@@ -176,7 +290,6 @@ class AdvancedOrbitalWorkflowLogic:
         return True
 
     def _execute_script4(self,run_id):
-        # --- Helper Functions ---
         def get_predicted_pos(node, label_prefix):
             if not node: return None
             idx = node.GetControlPointIndexByLabel(label_prefix)
@@ -201,7 +314,6 @@ class AdvancedOrbitalWorkflowLogic:
             closest_point = p1 + t * line_vec
             return f"{np.linalg.norm(pt - closest_point):.2f}"
 
-        # --- Main Logic ---
         true_n = slicer.util.getFirstNodeByName("Guyomarch_soft_tissue")
         if not true_n: raise ValueError("Ground truth node 'Guyomarch_soft_tissue' not found.")
         
@@ -216,16 +328,13 @@ class AdvancedOrbitalWorkflowLogic:
         
         folder_name = shNode.GetItemName(left_folder_item)
         
-        # --- THIS IS THE FIX: Parse the Model Type (Sex) instead of the methods ---
         model_match = re.search(r"Run\d+_(?P<model>Female|Male)_", folder_name)
         report_column_text = model_match.group('model') if model_match else f"Run {run_id}"
 
-        # Also get the methods for conditional checks
         methods_match = re.search(r"SI-(?P<si>.)_ML-(?P<ml>.)_AP-(?P<ap>.)", folder_name)
         methods = methods_match.groupdict() if methods_match else {}
 
         results = []
-        # 1. Always calculate point-to-point landmark errors
         for side_sfx, pred_node in [('L', pred_l), ('R', pred_r)]:
             for lmk_prefix in ['oa', 'op', 'os', 'oi', 'om', 'ol', 'p']:
                 label = f"{lmk_prefix}{side_sfx}"
@@ -234,8 +343,7 @@ class AdvancedOrbitalWorkflowLogic:
                 dist = f"{np.linalg.norm(t_p - p_p):.2f}" if t_p is not None and p_p is not None else "N/A"
                 results.append((f"{label}_error", dist, report_column_text))
         
-        # 2. Conditionally calculate point-to-line distances
-        if methods: # Only proceed if methods were successfully parsed
+        if methods:
             si_method_is_G = methods['si'] == 'G'
             ml_method_is_G = methods['ml'] == 'G'
             ap_method_uses_dlom = methods['ap'] in ['G', 'K']
@@ -267,16 +375,13 @@ class AdvancedOrbitalWorkflowGUI(qt.QWidget):
         super(AdvancedOrbitalWorkflowGUI,self).__init__(parent)
         self.logic = AdvancedOrbitalWorkflowLogic(self)
         self.runCounter = 1
-        self.setup() # This calls _setup_connections
+        self.setup()
         
-        # We only need ONE observer now, for the Mautner instructions.
-        # All the complex, failing logic for validation is removed.
         slicer.mrmlScene.AddObserver(slicer.mrmlScene.NodeAddedEvent, self.onAPMethodChanged)
         slicer.mrmlScene.AddObserver(slicer.mrmlScene.NodeRemovedEvent, self.onAPMethodChanged)
         
-        # Manually set the initial state of the UI
         self.onAPMethodChanged()
-        self.onRefreshValidation(silent=True) # Call this SILENTLY at startup
+        self.onRefreshValidation(silent=True)
 
     def setup(self):
         self.setWindowTitle("Advanced Orbital Workflow");self.mainLayout=qt.QVBoxLayout(self)
@@ -301,7 +406,14 @@ class AdvancedOrbitalWorkflowGUI(qt.QWidget):
         self.siMethodSelector=qt.QComboBox();self.siMethodSelector.addItems(["Guyomarc'h et al. 2012","Kazuta et al. 2022"]);layout.addRow("Superoinferior Method:",self.siMethodSelector)
         self.mlMethodSelector=qt.QComboBox();self.mlMethodSelector.addItems(["Guyomarc'h et al. 2012"]);layout.addRow("Mediolateral Method:",self.mlMethodSelector)
         self.apMethodSelector=qt.QComboBox();self.apMethodSelector.addItems(["Guyomarc'h et al. 2012","Kazuta et al. 2022","Mautner and Wilkinson 2003"]);layout.addRow("Anteroposterior Method:",self.apMethodSelector)
-        self.mautnerInstructions=qt.QLabel("<b>Action Required:</b> Create Closed Curves named 'L_orbit' and 'R_orbit'.");self.mautnerInstructions.setStyleSheet("color:#D4A017;font-weight:bold;");self.mautnerInstructions.setWordWrap(True);self.mautnerInstructions.setVisible(False);layout.addRow(self.mautnerInstructions)
+        self.mautnerInstructions = qt.QLabel(
+            "<b>Action Required for M&W:</b><br>"
+            "1. Draw closed curves 'L_orbit' and 'R_orbit'.<br>"
+            "2. Click 'Create M&W Tangent Lines' to draw the tangents."
+        );self.mautnerInstructions.setStyleSheet("color:#D4A017;font-weight:bold;");self.mautnerInstructions.setWordWrap(True);self.mautnerInstructions.setVisible(False);layout.addRow(self.mautnerInstructions)
+        self.createTangentsButton = qt.QPushButton("Create M&W Tangent Lines")
+        self.createTangentsButton.setVisible(False)
+        layout.addRow(self.createTangentsButton)
         self.runPlacementButton=qt.QPushButton("Run");layout.addRow(self.runPlacementButton)
         self.placementStatusLabel=qt.QLabel("Ready.");layout.addRow("Status:",self.placementStatusLabel)
         return box
@@ -327,6 +439,7 @@ class AdvancedOrbitalWorkflowGUI(qt.QWidget):
         self.loadSoftTissueButton.connect('clicked(bool)',lambda:self.onLoadMarkups(self.soft_tissue_url,"Guyomarch_soft_tissue"))
         self.runStep1Button.connect('clicked(bool)',lambda:self.logic.run_script_with_error_handling(self.logic._execute_script1))
         self.runStep2Button.connect('clicked(bool)',lambda:self.logic.run_script_with_error_handling(self.logic._execute_script2))
+        self.createTangentsButton.connect('clicked(bool)', self.onCreateTangents)
         self.runPlacementButton.connect('clicked(bool)',self.onRunPlacement)
         self.apMethodSelector.connect("currentIndexChanged(int)",self.onAPMethodChanged)
         self.runValidationButton.connect('clicked(bool)',self.onRunValidation)
@@ -335,21 +448,34 @@ class AdvancedOrbitalWorkflowGUI(qt.QWidget):
         self.cleanupAllButton.connect('clicked(bool)',self.onCleanupAll)
         self.refreshValidationButton.connect('clicked(bool)', self.onRefreshValidation)
 
-    def onAPMethodChanged(self):
-        isMautnerSelected=self.apMethodSelector.currentText=="Mautner and Wilkinson 2003"
-        self.mautnerInstructions.setVisible(isMautnerSelected)
-        l_orbit=slicer.util.getFirstNodeByName("L_orbit");r_orbit=slicer.util.getFirstNodeByName("R_orbit")
-        self.runPlacementButton.enabled=not isMautnerSelected or (l_orbit and r_orbit)
-        self.runPlacementButton.toolTip="Ready to run." if self.runPlacementButton.enabled else "Please create 'L_orbit' and 'R_orbit' curves first."
+    def onAPMethodChanged(self, caller=None, event=None, eventData=None):
+        isMautner = self.apMethodSelector.currentText == "Mautner and Wilkinson 2003"
+        self.mautnerInstructions.setVisible(isMautner)
+        self.createTangentsButton.setVisible(isMautner)
+
+        l_orbit = slicer.util.getFirstNodeByName("L_orbit")
+        r_orbit = slicer.util.getFirstNodeByName("R_orbit")
+        l_tangent = slicer.util.getFirstNodeByName("L_tangent")
+        r_tangent = slicer.util.getFirstNodeByName("R_tangent")
+
+        self.createTangentsButton.enabled = isMautner and bool(l_orbit and r_orbit)
+        self.createTangentsButton.toolTip = (
+            "Ready." if self.createTangentsButton.enabled
+            else "Draw 'L_orbit' and 'R_orbit' closed curves first."
+        )
+
+        if isMautner:
+            self.runPlacementButton.enabled = bool(l_tangent and r_tangent)
+            self.runPlacementButton.toolTip = (
+                "Ready to run." if self.runPlacementButton.enabled
+                else "Click 'Create M&W Tangent Lines' first."
+            )
+        else:
+            self.runPlacementButton.enabled = True
+            self.runPlacementButton.toolTip = "Ready to run."
     
     def onRefreshValidation(self, silent=False):
-        """
-        This function is the single source of truth. It manually checks all conditions
-        and updates the Run Selector and the Run Validation button state.
-        """
         shNode = slicer.vtkMRMLSubjectHierarchyNode.GetSubjectHierarchyNode(slicer.mrmlScene)
-        
-        # --- 1. Update the Run Selector dropdown ---
         current_selection = self.runSelector.currentText
         self.runSelector.blockSignals(True)
         self.runSelector.clear()
@@ -362,15 +488,10 @@ class AdvancedOrbitalWorkflowGUI(qt.QWidget):
         for i in range(childIDs.GetNumberOfIds()):
             itemID = childIDs.GetId(i)
             itemName = shNode.GetItemName(itemID)
-            
-            # --- THE CORRECT API CALL ---
-            # A folder is an item that has no data node associated with it.
             isFolder = shNode.GetItemDataNode(itemID) is None
-
             if isFolder and itemName.startswith("Run"):
                 match = re.search(r"Run(\d+)", itemName)
-                if match:
-                    run_numbers.add(match.group(1))
+                if match: run_numbers.add(match.group(1))
 
         sorted_runs = sorted(list(run_numbers), key=int)
         if sorted_runs:
@@ -380,10 +501,7 @@ class AdvancedOrbitalWorkflowGUI(qt.QWidget):
         
         self.runSelector.blockSignals(False)
 
-        # --- 2. Check all conditions to enable the validation button ---
         run_id = self.runSelector.currentText
-        
-        # Default to disabled
         self.runValidationButton.enabled = False
         
         truth_node_exists = slicer.util.getFirstNodeByName("Guyomarch_soft_tissue") is not None
@@ -395,21 +513,14 @@ class AdvancedOrbitalWorkflowGUI(qt.QWidget):
             for i in range(childIDs.GetNumberOfIds()):
                 itemID = childIDs.GetId(i)
                 itemName = shNode.GetItemName(itemID)
-
-                # --- THE CORRECT API CALL ---
                 isFolder = shNode.GetItemDataNode(itemID) is None
-                
                 if isFolder:
-                    if itemName.startswith(f"Run{run_id}") and "Left" in itemName:
-                        has_left_folder = True
-                    if itemName.startswith(f"Run{run_id}") and "Right" in itemName:
-                        has_right_folder = True
+                    if itemName.startswith(f"Run{run_id}") and "Left" in itemName: has_left_folder = True
+                    if itemName.startswith(f"Run{run_id}") and "Right" in itemName: has_right_folder = True
         
-        # Final decision
         all_conditions_met = truth_node_exists and run_id_exists and has_left_folder and has_right_folder
         self.runValidationButton.enabled = all_conditions_met
 
-        # Provide clear feedback
         if not truth_node_exists:
             self.runValidationButton.toolTip = "Validation requires 'Guyomarch_soft_tissue' node (Step 6)."
         elif not run_id_exists:
@@ -419,8 +530,7 @@ class AdvancedOrbitalWorkflowGUI(qt.QWidget):
         else:
             self.runValidationButton.toolTip = "Ready to validate."
 
-        if not silent:
-            slicer.util.infoDisplay("Validation status refreshed.")
+        if not silent: slicer.util.infoDisplay("Validation status refreshed.")
     
     def _create_collapsible_box(self,title):
         try:
@@ -430,12 +540,10 @@ class AdvancedOrbitalWorkflowGUI(qt.QWidget):
             box = qt.QGroupBox()
             box.setCheckable(True)
         box.text = title
-        # This is the correct way to set a layout on a ctkCollapsibleButton
         layout = qt.QFormLayout(box)
         return box
 
     def onRunPlacement(self):
-        # --- Check if settings have changed to decide whether to increment the run counter ---
         currentSettings = {
             "model": self.modelSelector.currentText.split(" ")[0],
             "si": self.siMethodSelector.currentText,
@@ -443,10 +551,8 @@ class AdvancedOrbitalWorkflowGUI(qt.QWidget):
             "ap": self.apMethodSelector.currentText
         }
         
-        # If lastRunSettings doesn't exist or if settings are different, increment counter
         if not hasattr(self, 'lastRunSettings') or self.lastRunSettings != currentSettings:
-            if hasattr(self, 'lastRunSettings'): # Don't increment on the very first run
-                 self.runCounter += 1
+            if hasattr(self, 'lastRunSettings'): self.runCounter += 1
             self.lastRunSettings = currentSettings
 
         self.logic.run_script_with_error_handling(self.logic._execute_script3,self.runCounter,self.modelSelector.currentText,self.model_urls,self.placementStatusLabel,self.siMethodSelector.currentText,self.mlMethodSelector.currentText,self.apMethodSelector.currentText)
@@ -459,8 +565,11 @@ class AdvancedOrbitalWorkflowGUI(qt.QWidget):
             slicer.util.infoDisplay(f"Successfully loaded '{node_name}'.")
         except Exception as e:slicer.util.errorDisplay(f"Failed to load from URL: {e}");slicer.util.showStatusMessage("")
 
-    def onRunPlacement(self):
-        self.logic.run_script_with_error_handling(self.logic._execute_script3,self.runCounter,self.modelSelector.currentText,self.model_urls,self.placementStatusLabel,self.siMethodSelector.currentText,self.mlMethodSelector.currentText,self.apMethodSelector.currentText)
+    def onCreateTangents(self):
+        ok = self.logic.run_script_with_error_handling(self.logic._execute_create_tangents)
+        if ok:
+            slicer.util.infoDisplay("L_tangent and R_tangent created.")
+            self.onAPMethodChanged()
 
     def onRunValidation(self):
         run_id=self.runSelector.currentText
@@ -494,5 +603,3 @@ except(NameError,KeyError):pass
 advancedWorkflowGUI=AdvancedOrbitalWorkflowGUI()
 dockWidget=qt.QDockWidget("Advanced Orbital Workflow");dockWidget.setWidget(advancedWorkflowGUI)
 slicer.util.mainWindow().addDockWidget(qt.Qt.RightDockWidgetArea,dockWidget);dockWidget.show()
-
-```
