@@ -1473,6 +1473,16 @@ def install_export_button_for(gui,
             # Filter landmarks for this run
             filtered = _collect_landmarks_for_variant(
                 all_landmarks, method, variant_meta)
+            
+            # --- NEW: Append Lines and Angles ---
+            filtered += _collect_line_lengths(method, variant_name)
+            filtered += _collect_angle_measurements(method, variant_name)
+            # ------------------------------------
+
+            if not filtered:
+                print(f"[export] {method} / {variant_name}: "
+                      "no landmarks matched — skipping")
+                continue
                 filtered += _collect_line_lengths(method, variant_name)
                 filtered += _collect_angle_measurements(method, variant_name)
             if not filtered:
