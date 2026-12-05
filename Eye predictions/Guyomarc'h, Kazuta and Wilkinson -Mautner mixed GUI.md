@@ -110,9 +110,20 @@ class AdvancedOrbitalWorkflowLogic:
         
         scene_path=os.path.join(slicer.app.temporaryPath,f"{model_key.replace(' ','_')}.mrb");statusLabel.text="Downloading...";slicer.app.processEvents()
         with urllib.request.urlopen(model_urls[model_key]) as resp,open(scene_path,'wb') as out_f:shutil.copyfileobj(resp,out_f)
-        statusLabel.text="Loading...";slicer.app.processEvents();before=set(slicer.util.getNodes().values())
-        if not slicer.util.loadScene(scene_path,{"clear":False}):raise RuntimeError("loadScene failed.")
-        
+        statusLabel.text="Loading...";slicer.app.processEvents()
+        before=set(slicer.util.getNodes().values())
+
+        # --- Suppress scene observers to avoid VTK display warnings during load ---
+        slicer.mrmlScene.RemoveObserver(slicer.mrmlScene.NodeAddedEvent, self.gui.onAPMethodChanged)
+        slicer.mrmlScene.RemoveObserver(slicer.mrmlScene.NodeRemovedEvent, self.gui.onAPMethodChanged)
+
+        if not slicer.util.loadScene(scene_path,{"clear":False}):
+            raise RuntimeError("loadScene failed.")
+
+        # --- Re-attach observers after load ---
+        slicer.mrmlScene.AddObserver(slicer.mrmlScene.NodeAddedEvent, self.gui.onAPMethodChanged)
+        slicer.mrmlScene.AddObserver(slicer.mrmlScene.NodeRemovedEvent, self.gui.onAPMethodChanged)
+
         newly_loaded_nodes = list(set(slicer.util.getNodes().values()) - before)
         for node in newly_loaded_nodes:
             self.trackNode(node)
@@ -220,7 +231,7 @@ class AdvancedOrbitalWorkflowLogic:
         statusLabel.text=f"SUCCESS! '{model_key}' placed."
         return True
 
-        def _execute_script4(self, run_id="1"):
+    def _execute_script4(self, run_id="1"):
         logging.info("--- Running Script 4: Validation ---")
         def get_node(name, req=True):
             n = slicer.util.getFirstNodeByName(name)
