@@ -1,4 +1,4 @@
-```python
+
 
 # ==============================================================================
 # Advanced Orbital Workflow - CONSOLE EDITION (v15 - Final Anatomical Solve)
@@ -29,10 +29,23 @@ class AdvancedOrbitalWorkflowLogic:
                 slicer.mrmlScene.RemoveNode(node)
         self.gui.createdNodeIDs.clear()
 
+    def trackPlacementNode(self, node):
+        if node and node.GetID() not in self.gui.placementNodeIDs:
+            self.gui.placementNodeIDs.append(node.GetID())
+
+    def undo_placement(self):
+        logging.info(f"Cleaning up {len(self.gui.placementNodeIDs)} placement nodes...")
+        for nodeID in self.gui.placementNodeIDs:
+            node = slicer.mrmlScene.GetNodeByID(nodeID)
+            if node:
+                slicer.mrmlScene.RemoveNode(node)
+        self.gui.placementNodeIDs.clear()
+
     def run_script_with_error_handling(self, script_function, *args):
         try: return script_function(*args)
         except Exception as e:
             slicer.util.errorDisplay(f"An error occurred: {e}", 30)
+            import traceback; traceback.print_exc()
             logging.error(f"Error during script execution: {e}", exc_info=True)
             return None
 
@@ -102,7 +115,12 @@ class AdvancedOrbitalWorkflowLogic:
         logging.info("--- Running Script 3: Place Eyeball ---")
         statusLabel.text="Starting...";slicer.app.processEvents()
         def unit(v):v=np.array(v,float);n=np.linalg.norm(v);return v/n if n>1e-9 else v
-        def get_pos(n,lbl):idx=n.GetControlPointIndexByLabel(lbl);pos=[0,0,0];assert idx!=-1,f"'{lbl}' not found!";n.GetNthControlPointPositionWorld(idx,pos);return np.array(pos)
+        def get_pos(n, lbl):
+            idx = n.GetControlPointIndexByLabel(lbl)
+            assert idx != -1, f"'{lbl}' not found!"
+            pos = np.zeros(3)                        # ← fixed
+            n.GetNthControlPointPositionWorld(idx, pos)
+            return pos
         
         side_sfx='_L' if 'Left' in model_key else '_R';side_lbl=side_sfx.replace('_','')
         sex='Male' if 'Male' in model_key else 'Female'
@@ -113,48 +131,86 @@ class AdvancedOrbitalWorkflowLogic:
         scene_path=os.path.join(slicer.app.temporaryPath,f"{model_key.replace(' ','_')}.mrb");statusLabel.text="Downloading...";slicer.app.processEvents()
         with urllib.request.urlopen(model_urls[model_key]) as resp,open(scene_path,'wb') as out_f:shutil.copyfileobj(resp,out_f)
         statusLabel.text="Loading...";slicer.app.processEvents()
-        before=set(slicer.util.getNodes().values())
 
-        # --- Suppress scene observers to avoid VTK display warnings during load ---
-        slicer.mrmlScene.RemoveObserver(slicer.mrmlScene.NodeAddedEvent, self.gui.onAPMethodChanged)
-        slicer.mrmlScene.RemoveObserver(slicer.mrmlScene.NodeRemovedEvent, self.gui.onAPMethodChanged)
+        # Snapshot existing node IDs BEFORE the load (iterate the scene directly,
+        # not via the name-keyed getNodes() dict, so duplicate names can't hide anything)
+        before_ids = {
+            slicer.mrmlScene.GetNthNode(i).GetID()
+            for i in range(slicer.mrmlScene.GetNumberOfNodes())
+        }
 
-        if not slicer.util.loadScene(scene_path,{"clear":False}):
-            raise RuntimeError("loadScene failed.")
+        self.gui._suppressObserver = True
+        try:
+            if not slicer.util.loadScene(scene_path, {"clear": False}):
+                raise RuntimeError("loadScene failed.")
+        finally:
+            self.gui._suppressObserver = False
 
-        # --- Re-attach observers after load ---
-        slicer.mrmlScene.AddObserver(slicer.mrmlScene.NodeAddedEvent, self.gui.onAPMethodChanged)
-        slicer.mrmlScene.AddObserver(slicer.mrmlScene.NodeRemovedEvent, self.gui.onAPMethodChanged)
-
-        newly_loaded_nodes = list(set(slicer.util.getNodes().values()) - before)
+        newly_loaded_nodes = [
+            slicer.mrmlScene.GetNthNode(i)
+            for i in range(slicer.mrmlScene.GetNumberOfNodes())
+            if slicer.mrmlScene.GetNthNode(i).GetID() not in before_ids
+        ]
         for node in newly_loaded_nodes:
-            self.trackNode(node)
+            self.trackPlacementNode(node)
 
-        oa_p,xf=None,None
+        print("Newly loaded nodes:")
         for n in newly_loaded_nodes:
-            if n.IsA("vtkMRMLLinearTransformNode") and "EyeTransform" in n.GetName():xf=n
+            print("   ", n.GetID(), n.GetClassName(), n.GetName())
+
+        oa_p, xf, model_lm_node = None, None, None
+        for n in newly_loaded_nodes:
+            if n.IsA("vtkMRMLLinearTransformNode") and "EyeTransform" in n.GetName():
+                xf = n
             elif n.IsA("vtkMRMLMarkupsFiducialNode"):
-                idx=n.GetControlPointIndexByLabel(f"oa{side_lbl}")
-                if idx!=-1:pos=[0,0,0];n.GetNthControlPointPositionWorld(idx,pos);oa_p=np.array(pos)
-        if not xf or oa_p is None:raise ValueError("Missing 'EyeTransform' or 'oa' from loaded model.")
+                idx = n.GetControlPointIndexByLabel(f"oa{side_lbl}")
+                if idx != -1:
+                    pos = np.zeros(3)
+                    n.GetNthControlPointPositionWorld(idx, pos)
+                    oa_p = pos
+                    model_lm_node = n
+                    print(f"   found oa{side_lbl} in '{n.GetName()}' at {pos.round(1)}")
+
+        if xf is None or oa_p is None:
+            raise ValueError(
+                f"Model '{model_key}' did not provide 'EyeTransform' and/or 'oa{side_lbl}'. "
+                "Either the selected file is the opposite eye, or an old duplicate node is interfering."
+            )
         
-        # --- LOCAL ORBITAL COORDINATE SYSTEM (From OBH and OBB) ---
-        p_s, p_i = np.zeros(3), np.zeros(3)
-        obh.GetNthControlPointPositionWorld(0, p_s)
-        obh.GetNthControlPointPositionWorld(1, p_i)
-        
+        # --- LOCAL ORBITAL COORDINATE SYSTEM (Orthogonal FHP / Sagittal axes) ---
+        fhp_n = unit(slicer.util.getNode('FHP').GetNormal())
+        sag_n = unit(slicer.util.getNode('Sagittal').GetNormal())
+
+        # Superior-Inferior = FHP normal, forced +Z (up)
+        v_s = fhp_n
+        if v_s[2] < 0:
+            v_s = -v_s
+
+        # Medial-Lateral = Sagittal normal, forced outward lateral per side
+        v_r = sag_n
+        if (side_lbl == 'R' and v_r[0] < 0) or (side_lbl == 'L' and v_r[0] > 0):
+            v_r = -v_r
+
+        # Anterior-Posterior = horizontal cross of the two, forced +Y (anterior)
+        v_a = unit(np.cross(v_r, v_s))
+        if v_a[1] < 0:
+            v_a = -v_a
+
+        # Anchor positions still from the OBB endpoints (needed for d and dlom)
         ek, d = np.zeros(3), np.zeros(3)
         obb.GetNthControlPointPositionWorld(0, ek)
         obb.GetNthControlPointPositionWorld(1, d)
         
-        if p_s[2] < p_i[2]: p_s, p_i = p_i, p_s
-        
-        v_s = unit(p_s - p_i)                   # Superior (Up)
-        v_r = unit(ek - d)                      # Lateral (Right/Left)
-        v_a = unit(np.cross(v_r, v_s))          # Anterior
+        # Project OBH onto vertical (v_s) and OBB onto horizontal (v_r)
+        p_s, p_i = np.zeros(3), np.zeros(3)
+        obh.GetNthControlPointPositionWorld(0, p_s)
+        obh.GetNthControlPointPositionWorld(1, p_i)
+        obh_len = abs(float(np.dot(p_s - p_i, v_s)))
+
+        obb_len = abs(float(np.dot(ek - d, v_r)))
 
         # 1. SI Prediction
-        obh_len = obh.GetLineLengthWorld()
+
         if si_method=="Kazuta et al. 2022":
             coeffs={"Male":{"L":0.585,"R":0.572},"Female":{"L":0.544,"R":0.536}}
             p_si = get_pos(lmk_n, f'sk{side_lbl}') - v_s * (coeffs[sex][side_lbl] * obh_len)
@@ -162,8 +218,11 @@ class AdvancedOrbitalWorkflowLogic:
             p_si = get_pos(lmk_n, f'sk{side_lbl}') - v_s * (0.441 * obh_len)
 
         # 2. ML Prediction
-        obb_len = obb.GetLineLengthWorld()
+
         p_ml = d + v_r * (0.576 * obb_len) # v_r points laterally for both sides
+        print(f"  OBB={obb_len:.2f}  OBH={obh_len:.2f}")
+        print(f"  ek={ek.round(1)}  d={d.round(1)}  |ek-d|={np.linalg.norm(ek-d):.2f}")
+        print(f"  d is medial?  L={d[0] > ek[0]}  R={d[0] < ek[0]}  (current side: {'L' if side_lbl=='L' else 'R'})")  
         
         # 3. Solve for Target Position
         if ap_method=="Mautner and Wilkinson 2003":
@@ -213,6 +272,55 @@ class AdvancedOrbitalWorkflowLogic:
             A,b=np.array([v_s,v_r,v_a]),np.array([np.dot(v_s,p_si),np.dot(v_r,p_ml),np.dot(v_a,p_ap)])
             target=np.linalg.solve(A,b)
 
+        # --- VISUAL CONFIRMATION OF THE THREE MEASUREMENTS (Guyomarc'h figure) ---
+        def _mk_line(name, p0, p1, rgb):
+            old = slicer.util.getFirstNodeByName(name)
+            if old: slicer.mrmlScene.RemoveNode(old)
+            ln = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsLineNode", name)
+            ln.AddControlPoint(p0); ln.AddControlPoint(p1)
+            dn = ln.GetDisplayNode()
+            dn.SetSelectedColor(*rgb); dn.SetColor(*rgb)
+            dn.SetLineThickness(0.6)
+            self.trackPlacementNode(ln)
+            return ln
+
+        def _mk_marker(name, p, label, rgb):
+            old = slicer.util.getFirstNodeByName(name)
+            if old: slicer.mrmlScene.RemoveNode(old)
+            mk = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsFiducialNode", name)
+            mk.AddControlPoint(p)
+            mk.SetNthControlPointLabel(0, label)
+            dn = mk.GetDisplayNode()
+            dn.SetSelectedColor(*rgb); dn.SetColor(*rgb)
+            dn.SetGlyphScale(0.8)
+            self.trackPlacementNode(mk)
+            return mk
+
+        if ap_method != "Mautner and Wilkinson 2003":
+            sk_pt   = get_pos(lmk_n, f'sk{side_lbl}')
+            d_pt    = get_pos(lmk_n, f'd{side_lbl}')
+            dlom_pt = get_pos(lmk_n, f'dlom{side_lbl}')
+
+            ln_si = _mk_line(f"CHECK_SI_{side_lbl}", sk_pt,   p_si, (0.0, 1.0, 0.0))
+            ln_ml = _mk_line(f"CHECK_ML_{side_lbl}", d_pt,    p_ml, (1.0, 0.0, 1.0))
+            ln_ap = _mk_line(f"CHECK_AP_{side_lbl}", dlom_pt, p_ap, (0.0, 0.5, 1.0))
+
+            _mk_marker(f"p_si_{side_lbl}", p_si, "p_si", (0.0, 1.0, 0.0))
+            _mk_marker(f"p_ml_{side_lbl}", p_ml, "p_ml", (1.0, 0.0, 1.0))
+            _mk_marker(f"p_ap_{side_lbl}", p_ap, "p_ap", (0.0, 0.5, 1.0))
+
+            # mid-point text markers so the actual values appear in the 3D view
+            _mk_marker(f"SI_txt_{side_lbl}", 0.5*(sk_pt + p_si),
+                       f"SI: {ln_si.GetLineLengthWorld():.2f} mm", (0.0, 1.0, 0.0))
+            _mk_marker(f"ML_txt_{side_lbl}", 0.5*(d_pt + p_ml),
+                       f"ML: {ln_ml.GetLineLengthWorld():.2f} mm", (1.0, 0.0, 1.0))
+            _mk_marker(f"AP_txt_{side_lbl}", 0.5*(dlom_pt + p_ap),
+                       f"AP: {ln_ap.GetLineLengthWorld():.2f} mm", (0.0, 0.5, 1.0))
+
+            print(f"  CHECK SI: drawn {ln_si.GetLineLengthWorld():.2f} mm | expected 0.441*OBH = {0.441*obh_len:.2f} mm")
+            print(f"  CHECK ML: drawn {ln_ml.GetLineLengthWorld():.2f} mm | expected 0.576*OBB = {0.576*obb_len:.2f} mm")
+            print(f"  CHECK AP: drawn {ln_ap.GetLineLengthWorld():.2f} mm | expected 0.513*OBH = {0.513*obh_len:.2f} mm")
+
         print("\n" + "="*40)
         print(f"DIAGNOSTICS FOR {model_key} [{ap_method}]")
         print(f"  Local v_s (Up)  : {v_s.round(3)}")
@@ -227,10 +335,33 @@ class AdvancedOrbitalWorkflowLogic:
             print(f"  target @ v_a     : {np.dot(target, v_a):.2f} (Should match {np.dot(p_ap, v_a):.2f})")
         print("="*40 + "\n")
         
-        t_v=target-oa_p;x_mat=vtk.vtkMatrix4x4();xf.GetMatrixTransformToParent(x_mat)
-        t_mat=vtk.vtkMatrix4x4();[t_mat.SetElement(i,3,t_v[i]) for i in range(3)]
-        vtk.vtkMatrix4x4.Multiply4x4(t_mat,x_mat,x_mat);xf.SetMatrixTransformToParent(x_mat)
-        statusLabel.text=f"SUCCESS! '{model_key}' placed."
+        # Translation-only: move the whole model so its oa lands on target.
+        # (Rigid translation preserves every landmark's relative position;
+        # oa is the anchor point.)
+        t_v = target - oa_p
+        xm = vtk.vtkMatrix4x4()
+        xf.GetMatrixTransformToParent(xm)
+        tm = vtk.vtkMatrix4x4()
+        for i in range(3):
+            tm.SetElement(i, 3, float(t_v[i]))
+        vtk.vtkMatrix4x4.Multiply4x4(tm, xm, xm)
+        xf.SetMatrixTransformToParent(xm)
+
+        # Sanity check: after this transform, oa should be at target.
+        X = np.eye(4)
+        xm2 = vtk.vtkMatrix4x4(); xf.GetMatrixTransformToParent(xm2)
+        for i in range(4):
+            for j in range(4):
+                X[i, j] = xm2.GetElement(i, j)
+        # The model's local oa (before translation) was at oa_p_old = oa_p;
+        # after translation by t_v, oa should now be at oa_p + t_v = target.
+        oa_idx = model_lm_node.GetControlPointIndexByLabel(f"oa{side_lbl}")
+        p_after = np.zeros(3)
+        model_lm_node.GetNthControlPointPositionWorld(oa_idx, p_after)
+        print(f"  check: oa is now at {p_after.round(2)}  (target {target.round(2)})")
+
+        statusLabel.text = f"SUCCESS! '{model_key}' placed."
+        self.logic.undo_placement()
         return True
 
     def _execute_script4(self, run_id="1"):
@@ -241,10 +372,9 @@ class AdvancedOrbitalWorkflowLogic:
             return n
             
         def get_pos(n, lbl):
-            if not n: return None
             idx = n.GetControlPointIndexByLabel(lbl)
-            if idx == -1: return None
             pos = np.zeros(3)
+            assert idx != -1, f"'{lbl}' not found!"
             n.GetNthControlPointPositionWorld(idx, pos)
             return pos
             
@@ -297,8 +427,10 @@ class AdvancedOrbitalWorkflowGUI(qt.QWidget):
         super(AdvancedOrbitalWorkflowGUI, self).__init__(parent)
         self.logic = AdvancedOrbitalWorkflowLogic(self)
         self.createdNodeIDs = []
+        self.placementNodeIDs = []          # ← new: eyeballs + check lines/markers
+        self._suppressObserver = False          # ← add this line
         self.setup()
-        
+
         slicer.mrmlScene.AddObserver(slicer.mrmlScene.NodeAddedEvent, self.onAPMethodChanged)
         slicer.mrmlScene.AddObserver(slicer.mrmlScene.NodeRemovedEvent, self.onAPMethodChanged)
         self.onAPMethodChanged()
@@ -362,7 +494,9 @@ class AdvancedOrbitalWorkflowGUI(qt.QWidget):
         self._add_to_box_layout(step6Box, [qt.QLabel("Compares predicted vs. ground truth landmarks."), self.runStep6Button, self.validationResultsTable, self.copyTableButton])
 
         manageBox=self._create_collapsible_box("Management")
-        self.cleanupButton=qt.QPushButton("Clean Up All Generated Nodes");self._add_to_box_layout(manageBox,[self.cleanupButton])
+        self.cleanupButton=qt.QPushButton("Clean Up Placement (Eyeballs + Guides)")
+        self.fullResetButton=qt.QPushButton("Full Reset (Blueprint + Measurements + Placement)")
+        self._add_to_box_layout(manageBox,[self.cleanupButton, self.fullResetButton])
         self.mainLayout.addStretch(1)
 
         self.loadHardTissueButton.connect('clicked(bool)', lambda: self.onLoadMarkups(self.hard_tissue_url, "Guyomarch_hard_tissue"))
@@ -373,6 +507,7 @@ class AdvancedOrbitalWorkflowGUI(qt.QWidget):
         self.apMethodSelector.connect("currentIndexChanged(int)",self.onAPMethodChanged)
         self.runStep6Button.connect('clicked(bool)',self.onRunValidation)
         self.cleanupButton.connect('clicked(bool)',self.onCleanup)
+        self.fullResetButton.connect('clicked(bool)',self.onFullReset)
         self.copyTableButton.connect('clicked(bool)', self.onCopyToClipboard)
 
     def _create_collapsible_box(self, title):
@@ -391,12 +526,14 @@ class AdvancedOrbitalWorkflowGUI(qt.QWidget):
         box.setLayout(layout)
 
     def onAPMethodChanged(self, caller=None, event=None, eventData=None):
+        if self._suppressObserver:
+            return
         isMautner = self.apMethodSelector.currentText == "Mautner and Wilkinson 2003"
         self.mautnerInstructions.setVisible(isMautner)
-        
+
         l_orbit = slicer.util.getFirstNodeByName("L_orbit")
         r_orbit = slicer.util.getFirstNodeByName("R_orbit")
-        
+
         if isMautner:
             self.runStep4Button.enabled = bool(l_orbit and r_orbit)
             self.runStep4Button.toolTip = "Ready." if self.runStep4Button.enabled else "Draw 'L_orbit' and 'R_orbit' closed curves first."
@@ -445,11 +582,18 @@ class AdvancedOrbitalWorkflowGUI(qt.QWidget):
         self.validationResultsTable.resizeColumnsToContents()
 
     def onCleanup(self):
+        self.logic.undo_placement()                     # ← placement only
+        self.validationResultsTable.setRowCount(0)
+        self.placementStatusLabel.text = "Ready."
+        slicer.util.infoDisplay("Placement cleaned up.")
+    
+    def onFullReset(self):
+        self.logic.undo_placement()
         self.logic.undo_all()
         self.validationResultsTable.setRowCount(0)
         self.placementStatusLabel.text="Ready."
-        slicer.util.infoDisplay("Cleanup complete.")
-
+        slicer.util.infoDisplay("Full reset complete (blueprint, measurements, placement all removed).")
+    
     def onCopyToClipboard(self):
         clipboard = qt.QApplication.clipboard()
         text = ""
@@ -474,4 +618,3 @@ dockWidget.setWidget(advancedWorkflowGUI)
 slicer.util.mainWindow().addDockWidget(qt.Qt.RightDockWidgetArea, dockWidget)
 dockWidget.show()
 
-```
